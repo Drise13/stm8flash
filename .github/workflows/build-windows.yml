@@ -1,0 +1,97 @@
+name: Windows x64 backend
+
+on:
+  push:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-libusb
+            python
+            git
+      - name: Build native ST-LINK backend
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/source dist/licenses
+          git rev-parse HEAD > dist/build-info.txt
+          # Exclude the POSIX-only ESP serial backend from the Windows build.
+          python - <<'PY'
+          import pathlib, re
+          p = pathlib.Path('main.c')
+          pattern = r'\{\s*"espstlink",\s*ESP_STLink,\s*0,\s*0,\s*espstlink_pgm_open,\s*espstlink_pgm_close,\s*espstlink_srst,\s*espstlink_swim_read_range,\s*espstlink_swim_write_range,\s*\},'
+          s, n = re.subn(pattern, '', p.read_text(encoding='utf-8'))
+          if n != 1:
+              raise SystemExit('Unexpected programmer table; review Windows patch')
+          p.write_text(s, encoding='utf-8')
+          PY
+          gcc -std=gnu99 -O2 -DWIN32 -DSTM8FLASH_LIBUSB_QUIET \
+            -include malloc.h -static-libgcc -o dist/stm8flash.exe \
+            stlink.c stlinkv2.c main.c byte_utils.c ihex.c srec.c stm8.c -lusb-1.0
+          cp /ucrt64/bin/libusb-1.0.dll dist/
+          if test -f /ucrt64/bin/libwinpthread-1.dll; then
+            cp /ucrt64/bin/libwinpthread-1.dll dist/
+          fi
+          for binary in dist/*.exe dist/*.dll; do
+            objdump -f "$binary" | tee /tmp/pe-info.txt
+            grep -q 'file format pei-x86-64' /tmp/pe-info.txt
+            objdump -p "$binary" | grep 'DLL Name' || true
+          done
+          # Include corresponding source and the exact CI recipe.
+          git ls-files -z | tar --null -T - -cf - | tar -xf - -C dist/source
+          for pkg in mingw-w64-ucrt-x86_64-libusb mingw-w64-ucrt-x86_64-libwinpthread; do
+            pacman -Q "$pkg" >> dist/build-info.txt || true
+            while IFS= read -r license; do
+              if test -f "$license"; then
+                mkdir -p "dist/licenses/$pkg"
+                cp "$license" "dist/licenses/$pkg/"
+              fi
+            done < <(pacman -Qlq "$pkg" 2>/dev/null | grep '/share/licenses/' || true)
+          done
+          gcc --version >> dist/build-info.txt
+      - name: Verify standalone Windows executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Avoid accidentally loading MSYS2 DLLs from PATH.
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $exe = Join-Path $pwd 'dist\stm8flash.exe'
+          $helpText = (& $exe -h 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "Help failed: $LASTEXITCODE" }
+          Write-Host $helpText
+          foreach ($flag in @('-L','-R','-S','-r','-w','-u')) {
+            if ($helpText -notmatch ('(?m)^\s*' + [regex]::Escape($flag) + '\s')) {
+              throw "Missing command: $flag"
+            }
+          }
+          if ($helpText -notmatch '\bstlinkv3\b') { throw 'Missing ST-LINK V3' }
+          $parts = (& $exe -l 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $parts -notmatch '\bstm8l052c6\b') {
+            throw 'Device list check failed'
+          }
+          & $exe -L
+          if ($LASTEXITCODE -ne 0) { throw "Enumeration failed: $LASTEXITCODE" }
+          Get-ChildItem dist -File | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content -Encoding ascii dist\SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stm8flash-windows-x64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
