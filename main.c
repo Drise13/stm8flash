@@ -8,6 +8,8 @@
 #include <strings.h>
 #include <stdbool.h>
 #include <assert.h>
+#include <stdint.h>
+#include "byte_utils.h"
 
 #include <unistd.h>
 
@@ -128,6 +130,7 @@ void print_help_and_exit(const char *name, bool err) {
 	fprintf(stream, "\t-w <filename>  Write data from file to device\n");
 	fprintf(stream, "\t-v <filename>  Verify data in device against file\n");
 	fprintf(stream, "\t-R             Reset the device only\n");
+	fprintf(stream, "\t-T             Read target voltage only (V2/V3, no SWIM entry)\n");
 	fprintf(stream, "\t-L             List attached ST-LINK compatible programmers and their serial numbers\n");
 	fprintf(stream, "\t-V             Print Date(YearMonthDay-Version) and Version format is IE: 20171204-1.0\n");
 	fprintf(stream, "\t-u             Unlock. Reset option bytes to factory default to remove write protection.\n");
@@ -349,6 +352,42 @@ void dump_stlink_programmers(void) {
 	libusb_exit(ctx);
 }
 
+/* STLINK_GET_VDD (0xF7): read two little-endian ADC values.
+ * No pgm->open(), mode change, reset, or SWIM transaction.
+ * Bounded transfers; a missing reference is an error, not a disconnected target.
+ */
+static int target_voltage(programmer_t *pgm) {
+    unsigned char cmd[16] = {0xf7};
+    unsigned char reply[8] = {0};
+    int n = 0;
+    int ep_out = pgm->type == STLinkV2 ? 2 : 1;
+    int rc = libusb_bulk_transfer(pgm->dev_handle, ep_out | LIBUSB_ENDPOINT_OUT,
+                                 cmd, sizeof(cmd), &n, 500);
+    if (rc != 0 || n != sizeof(cmd)) {
+        fprintf(stderr, "Target voltage request failed (%d, %d bytes)\n", rc, n);
+        return 1;
+    }
+    rc = libusb_bulk_transfer(pgm->dev_handle, 1 | LIBUSB_ENDPOINT_IN,
+                             reply, sizeof(reply), &n, 500);
+    if (rc != 0 || n != sizeof(reply)) {
+        fprintf(stderr, "Target voltage response failed (%d, %d bytes)\n", rc, n);
+        return 1;
+    }
+    uint32_t ref = load_int(reply, 4, MP_LITTLE_ENDIAN);
+    uint32_t adc = load_int(reply + 4, 4, MP_LITTLE_ENDIAN);
+    if (!ref) {
+        fprintf(stderr, "Target voltage reference unavailable\n");
+        return 1;
+    }
+    double volts = 2.4 * adc / ref;
+    if (volts > 6.0) {
+        fprintf(stderr, "Invalid target voltage response\n");
+        return 1;
+    }
+    printf("TARGET_VOLTAGE=%.3f\n", volts);
+    return 0;
+}
+
 const stm8_device_t *get_part(const char *name)
 {
 	for(unsigned int i = 0; stm8_devices[i].name; i++)
@@ -368,6 +407,7 @@ int main(int argc, char **argv) {
 	char filename[256];
 	memset(filename, 0, sizeof(filename));
 	bool need_file = true;
+	bool voltage_only = false;
 	char pgm_serialno[64];
 	memset(pgm_serialno, 0, sizeof(pgm_serialno));
 	// Parsing command line
@@ -388,7 +428,7 @@ int main(int argc, char **argv) {
 	setbuf (stderr, 0); // Make stderr unbuffered (which is the default on POSIX anyway, but not on Windows).
 	setbuf (stdout, 0); // Also make stdout unbuffered (performance doesn't matter much here, bug quick progress display is useful).
 
-	while((c = getopt(argc, argv, "r:w:v:c:S:p:d:s:b:hluVLR")) != (char)-1) {
+	while((c = getopt(argc, argv, "r:w:v:c:S:p:d:s:b:hluVLRT")) != (char)-1) {
 		switch(c) {
 			case 'c':
 				pgm_specified = true;
@@ -460,6 +500,9 @@ int main(int argc, char **argv) {
 			case 'V':
 				print_version_and_exit( (bool)0);
 				break;
+			case 'T':
+				voltage_only = true;
+				break;
 			case 'R':
 				action = RESET;
 				need_file = false;
@@ -483,6 +526,19 @@ int main(int argc, char **argv) {
 	}
 	if(!pgm)
 		spawn_error("No programmer has been specified");
+	if (voltage_only) {
+		if (action != NONE || !pgm_serialno_specified || !pgm_serialno[0])
+			spawn_error("Voltage sensing requires -S serial and no programming action");
+		if (pgm->type != STLinkV2 && pgm->type != STLinkV21 && pgm->type != STLinkV3)
+			spawn_error("Voltage sensing requires ST-LINK V2/V3");
+		if (!usb_init(pgm, true, pgm_serialno))
+			spawn_error("Couldn't initialize stlink");
+		int rc = target_voltage(pgm);
+		libusb_release_interface(pgm->dev_handle, 0);
+		libusb_close(pgm->dev_handle);
+		libusb_exit(pgm->ctx);
+		return rc;
+	}
 	pgm->port = port;
 	if(part_specified && !part) {
 		fprintf(stderr, "No valid part specified. Use -l to see the list of supported devices.\n");
