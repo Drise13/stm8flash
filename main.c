@@ -172,127 +172,98 @@ void serialno_to_hex(const char *serialno, const int length, char *serialno_hex)
 		fprintf (stderr, "WARNING: Serial Number 303030303030303030303031 is most likely an invalid number reported due to a bug in older programmer firmware versions.\n");
 }
 
-bool usb_init(programmer_t *pgm, bool pgm_serialno_specified, char *pgm_serialno) {
-	if (!pgm->usb_vid && !pgm->usb_pid) return(true);
+/* STLINK-V3SET has a second PID when configured for dual VCP/no MSD.
+ * Both firmware configurations use debug interface 0 and the same SWIM endpoints. */
+static bool programmer_usb_matches(const programmer_t *pgm, uint16_t vid, uint16_t pid) {
+	if (!pgm->name || !pgm->usb_vid || vid != pgm->usb_vid)
+		return false;
+	return pid == pgm->usb_pid ||
+		(pgm->type == STLinkV3 && pid == 0x3753);
+}
 
+bool usb_init(programmer_t *pgm, bool pgm_serialno_specified, char *pgm_serialno) {
+	if (!pgm->usb_vid && !pgm->usb_pid) return true;
 	libusb_device **devs;
 	libusb_context *ctx = NULL;
-	int numOfProgrammers = 0;
-	char vendor[32];
-	char device[32];
-	char serialno[32];
-	char serialno_hex[64 + 1] = {0};
-
-
-	int r;
-	ssize_t cnt;
-	r = libusb_init(&ctx);
-	if(r < 0) return(false);
-
-	{
+	if (libusb_init(&ctx) < 0) return false;
 #ifdef STM8FLASH_LIBUSB_QUIET
-		const int usb_debug_level = 0;
+	const int usb_debug_level = 0;
 #else
-		const int usb_debug_level = 3;
+	const int usb_debug_level = 3;
 #endif
 #if defined(LIBUSB_API_VERSION) && (LIBUSB_API_VERSION >= 0x01000106)
-		libusb_set_option(ctx, LIBUSB_OPTION_LOG_LEVEL, usb_debug_level);
+	libusb_set_option(ctx, LIBUSB_OPTION_LOG_LEVEL, usb_debug_level);
 #else
-		libusb_set_debug(ctx, usb_debug_level);
+	libusb_set_debug(ctx, usb_debug_level);
 #endif
+	ssize_t cnt = libusb_get_device_list(ctx, &devs);
+	if (cnt < 0) {
+		libusb_exit(ctx);
+		return false;
 	}
 
-	cnt = libusb_get_device_list(ctx, &devs);
-	if(cnt < 0) return(false);
-
-	// count available programmers
-	for(int i=0; i<cnt; i++) {
+	pgm->dev_handle = NULL;
+	int matches = 0;
+	for (ssize_t i = 0; i < cnt; i++) {
 		struct libusb_device_descriptor desc;
-		libusb_get_device_descriptor(devs[i], &desc);
-		if(desc.idVendor == pgm->usb_vid && desc.idProduct == pgm->usb_pid) {
-			numOfProgrammers++;
-		}
+		libusb_device_handle *handle = NULL;
+		if (libusb_get_device_descriptor(devs[i], &desc) != 0 ||
+		    !programmer_usb_matches(pgm, desc.idVendor, desc.idProduct))
+			continue;
+		matches++;
+		if (pgm->dev_handle || libusb_open(devs[i], &handle) != 0)
+			continue;
 
-	}
-
-	if(numOfProgrammers > 1 || pgm_serialno_specified){
-
-		// no serialno given
-		if(!pgm_serialno_specified) {
-			fprintf(stderr, "WARNING: More than one programmer found but no serial number given. Programmer 1 will be used:\n");
-			pgm->dev_handle = libusb_open_device_with_vid_pid(ctx, pgm->usb_vid, pgm->usb_pid);
-		}
-
-		numOfProgrammers = 0;
-		int i=0;
-		for(i=0; i<cnt; i++) {
-			struct libusb_device_descriptor desc;
-			libusb_device_handle *tempHandle;
-
-			libusb_get_device_descriptor(devs[i], &desc);
-			if(desc.idVendor == pgm->usb_vid && desc.idProduct == pgm->usb_pid) {
-				numOfProgrammers++;
-
-				if (libusb_open(devs[i], &tempHandle))
-					continue;
-
-				libusb_get_string_descriptor_ascii(tempHandle, desc.iManufacturer, (unsigned char*)vendor, sizeof(vendor));
-				libusb_get_string_descriptor_ascii(tempHandle, desc.iProduct, (unsigned char*)device, sizeof(device));
-				int serialno_length = libusb_get_string_descriptor_ascii(tempHandle, desc.iSerialNumber, (unsigned char*)serialno, sizeof(serialno));
-				if (serialno_length > 32) serialno_length = 32;
-				serialno_to_hex(serialno, serialno_length, serialno_hex);
-
-				// print programmer data if no serial number specified
-				if(!pgm_serialno_specified) {
-					fprintf(stderr, "Programmer %d: %s %s, Serial Number: %.*s\n", numOfProgrammers, vendor, device, 2*serialno_length, serialno_hex);
-				}
-				else
-				{
-					// otherwise check if it's the correct one
-					if(0==strcmp(serialno_hex, pgm_serialno)) {
-						pgm->dev_handle = tempHandle;
-						break;
-					}
-				}
-				libusb_close(tempHandle);
+		if (pgm_serialno_specified) {
+			char serialno[32] = {0};
+			char serialno_hex[65] = {0};
+			int n = libusb_get_string_descriptor_ascii(handle, desc.iSerialNumber,
+			    (unsigned char*)serialno, sizeof(serialno));
+			if (n <= 0 || n > (int)sizeof(serialno)) {
+				libusb_close(handle);
+				continue;
 			}
-
+			serialno_to_hex(serialno, n, serialno_hex);
+			if (strcmp(serialno_hex, pgm_serialno) != 0) {
+				libusb_close(handle);
+				continue;
+			}
 		}
-		if(pgm_serialno_specified && i==cnt) {
-			fprintf(stderr, "ERROR: No programmer with serial number %s found.\n", pgm_serialno);
-			return(false);
-		}
+		pgm->dev_handle = handle;
 	}
-	else
-	{
-		pgm->dev_handle = libusb_open_device_with_vid_pid(ctx, pgm->usb_vid, pgm->usb_pid);
+	libusb_free_device_list(devs, 1);
+	if (!pgm->dev_handle) {
+		fprintf(stderr, "No accessible matching USB programmer found.\n");
+		libusb_exit(ctx);
+		return false;
 	}
+	if (!pgm_serialno_specified && matches > 1)
+		fprintf(stderr, "WARNING: Multiple programmers found; using the first accessible one.\n");
 
-
-
-
+	if (libusb_kernel_driver_active(pgm->dev_handle, 0) == 1 &&
+	    libusb_detach_kernel_driver(pgm->dev_handle, 0) != 0) {
+		fprintf(stderr, "Unable to detach USB kernel driver.\n");
+		libusb_close(pgm->dev_handle);
+		libusb_exit(ctx);
+		pgm->dev_handle = NULL;
+		return false;
+	}
+	int rc = libusb_claim_interface(pgm->dev_handle, 0);
+	if (rc != 0) {
+		fprintf(stderr, "Unable to claim USB debug interface: %s\n", libusb_error_name(rc));
+		libusb_close(pgm->dev_handle);
+		libusb_exit(ctx);
+		pgm->dev_handle = NULL;
+		return false;
+	}
 	pgm->ctx = ctx;
-	if (!pgm->dev_handle) spawn_error("Could not open USB device.");
-	// assert(pgm->dev_handle);
-
-	libusb_free_device_list(devs, 1); //free the list, unref the devices in it
-
-	if(libusb_kernel_driver_active(pgm->dev_handle, 0) == 1) { //find out if kernel driver is attached
-		int r = libusb_detach_kernel_driver(pgm->dev_handle, 0);
-		assert(r == 0);
-	}
-
-	r = libusb_claim_interface(pgm->dev_handle, 0);
-	assert(r == 0);
-
-	return(true);
+	return true;
 }
 
 static bool is_interesting_usb(const uint16_t vid, const uint16_t pid) {
-	for (int i = 0; i < (sizeof(pgms) / sizeof(pgms[0])); i++) {
-		if ((pgms[i].usb_pid == pid) && (pgms[i].usb_vid == vid)) {
+	for (int i = 0; pgms[i].name; i++) {
+		if (programmer_usb_matches(&pgms[i], vid, pid))
 			return true;
-		}
 	}
 	return false;
 }
@@ -303,7 +274,7 @@ void dump_stlink_programmers(void) {
 	char vendor[32];
 	char device[32];
 	char serialno[32];
-	char serialno_hex[64];
+	char serialno_hex[65];
 
 	int r;
 	r = libusb_init(&ctx);
@@ -323,22 +294,34 @@ void dump_stlink_programmers(void) {
 	}
 
 	const int cnt = libusb_get_device_list(ctx, &devs);
-	if(cnt < 0) return;
+	if(cnt < 0) { libusb_exit(ctx); return; }
 
 	int numOfProgrammers = 0;
 	// count available programmers
 	for (int i = 0; i < cnt; i++) {
 		struct libusb_device_descriptor desc;
 		libusb_device_handle *tempHandle;
-		libusb_get_device_descriptor(devs[i], &desc);
+		if (libusb_get_device_descriptor(devs[i], &desc) != 0) continue;
 
 		if (is_interesting_usb(desc.idVendor, desc.idProduct)) {
 			if (libusb_open(devs[i], &tempHandle))
 				continue;
 
-			libusb_get_string_descriptor_ascii(tempHandle, desc.iManufacturer, (unsigned char*)vendor, sizeof(vendor));
-			libusb_get_string_descriptor_ascii(tempHandle, desc.iProduct, (unsigned char*)device, sizeof(device));
+			memset(vendor, 0, sizeof(vendor));
+			memset(device, 0, sizeof(device));
+			memset(serialno, 0, sizeof(serialno));
+			memset(serialno_hex, 0, sizeof(serialno_hex));
+			int vn = libusb_get_string_descriptor_ascii(tempHandle, desc.iManufacturer, (unsigned char*)vendor, sizeof(vendor) - 1);
+			int pn = libusb_get_string_descriptor_ascii(tempHandle, desc.iProduct, (unsigned char*)device, sizeof(device) - 1);
+			if (vn <= 0) strcpy(vendor, "STMicroelectronics");
+			if (pn <= 0) strcpy(device, "ST-LINK");
 			const int serialno_length = libusb_get_string_descriptor_ascii(tempHandle, desc.iSerialNumber, (unsigned char*)serialno, sizeof(serialno));
+			if (serialno_length <= 0 || serialno_length > (int)sizeof(serialno)) {
+				fprintf(stderr, "USB programmer %04x:%04x has no readable serial number; skipped.\n",
+				    desc.idVendor, desc.idProduct);
+				libusb_close(tempHandle);
+				continue;
+			}
 			serialno_to_hex(serialno, serialno_length, serialno_hex);
 
 			// print programmer data if no serial number specified
